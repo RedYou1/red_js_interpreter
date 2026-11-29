@@ -33,6 +33,7 @@ pub fn new_runnable_with_object(
                 Rc::new(RefCell::new(JsValue::BigInt(runnable.params.len() as i64))),
             ),
         ]),
+        property_descriptors: std::collections::HashMap::new(),
         non_enumerable: std::collections::HashSet::new(),
         formating: false,
     }));
@@ -133,12 +134,21 @@ pub fn run_function_object(
 
     let proto = Rc::new(RefCell::new(Prototype {
         name: None,
-        properties: params
+        properties: runnable
+            .params
             .iter()
-            .take(runnable.params.len())
             .enumerate()
-            .map(|(i, param)| (runnable.params[i].as_str().into(), param.clone()))
+            .map(|(index, name)| {
+                (
+                    name.as_str().into(),
+                    params
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(RefCell::new(JsValue::Undefined))),
+                )
+            })
             .collect(),
+        property_descriptors: std::collections::HashMap::new(),
         non_enumerable: std::collections::HashSet::new(),
         formating: false,
     }));

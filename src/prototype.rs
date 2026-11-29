@@ -6,12 +6,22 @@ use std::{
     rc::Rc,
 };
 
-use crate::{JsValue, PROTO_NAME, inline_borrow};
+use crate::{JsValue, PROTO_NAME, RUNNABLE, inline_borrow};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PropertyDescriptor {
+    pub accessor: bool,
+    pub getter: Option<Rc<RefCell<JsValue>>>,
+    pub setter: Option<Rc<RefCell<JsValue>>>,
+    pub writable: bool,
+    pub configurable: bool,
+}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Prototype {
     pub name: Option<&'static str>,
     pub properties: HashMap<JsValue, Rc<RefCell<JsValue>>>,
+    pub property_descriptors: HashMap<JsValue, PropertyDescriptor>,
     pub non_enumerable: std::collections::HashSet<JsValue>,
     pub formating: bool,
 }
@@ -72,6 +82,32 @@ impl Prototype {
         result
     }
 
+    pub fn find_descriptor(
+        this: Rc<RefCell<Self>>,
+        key: &JsValue,
+    ) -> Option<(Rc<RefCell<Self>>, PropertyDescriptor)> {
+        let parent = {
+            let object = this.borrow();
+            if object.properties.contains_key(key) {
+                return object
+                    .property_descriptors
+                    .get(key)
+                    .cloned()
+                    .map(|descriptor| (this.clone(), descriptor));
+            }
+            object.parent()
+        };
+        parent.and_then(|parent| Self::find_descriptor(parent, key))
+    }
+
+    pub(crate) fn callable_object(value: &Rc<RefCell<JsValue>>) -> Option<Rc<RefCell<Self>>> {
+        let JsValue::Prototype(function) = inline_borrow!(value.clone()) else {
+            return None;
+        };
+        let runnable = Self::find(function.clone(), &RUNNABLE.into()).1;
+        matches!(inline_borrow!(runnable), JsValue::Function(_)).then_some(function)
+    }
+
     pub fn parent(&self) -> Option<Rc<RefCell<Prototype>>> {
         self.properties.get(&PROTO_NAME.into()).and_then(|proto| {
             if let JsValue::Prototype(ref proto) = inline_borrow!(proto) {
@@ -95,6 +131,7 @@ impl Prototype {
         Rc::new(RefCell::new(Prototype {
             name,
             properties,
+            property_descriptors: HashMap::new(),
             non_enumerable: std::collections::HashSet::new(),
             formating: false,
         }))

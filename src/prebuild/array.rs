@@ -645,6 +645,70 @@ new_class! {
         }
         CodeResult::Return(value(JsValue::Prototype(this)))
     },
+    sort, fn_direct,
+    |env, this, arguments| {
+        let this = this.borrow().unwrap_proto("Array.sort for this");
+        let comparator = arguments.first().cloned();
+        let comparator = match comparator {
+            None => None,
+            Some(comparator) if matches!(inline_borrow!(comparator.clone()), JsValue::Undefined) => None,
+            Some(comparator) => match Prototype::callable_object(&comparator) {
+                Some(comparator) => Some(comparator),
+                None => return CodeResult::Error(value(JsValue::String(
+                    "Array.sort comparator is not callable".to_owned(),
+                ))),
+            },
+        };
+        let length = array_length(&this);
+        let mut elements = (0..length)
+            .map(|index| array_element(&this, index))
+            .collect::<Vec<_>>();
+        for index in 1..elements.len() {
+            let current = elements[index].clone();
+            let mut insertion_index = index;
+            while insertion_index > 0 {
+                let previous = elements[insertion_index - 1].clone();
+                let should_shift = if let Some(comparator) = &comparator {
+                    let result = run_function_object(
+                        comparator.clone(),
+                        value(JsValue::Undefined),
+                        vec![previous.clone(), current.clone()],
+                        env.logger.clone(),
+                    );
+                    let result = match result {
+                        CodeResult::Return(result)
+                        | CodeResult::Normal(result)
+                        | CodeResult::NormalMember(result, _, _) => result,
+                        CodeResult::Error(error) => return CodeResult::Error(error),
+                        _ => value(JsValue::Undefined),
+                    };
+                    match inline_borrow!(result) {
+                        JsValue::BigInt(result) => result > 0,
+                        JsValue::Number(result) => result > 0.0,
+                        JsValue::Boolean(result) => result,
+                        JsValue::String(result) => {
+                            result.parse::<f64>().is_ok_and(|result| result > 0.0)
+                        }
+                        _ => false,
+                    }
+                } else {
+                    string_value(&previous) > string_value(&current)
+                };
+                if !should_shift {
+                    break;
+                }
+                elements[insertion_index] = previous;
+                insertion_index -= 1;
+            }
+            elements[insertion_index] = current;
+        }
+        for (index, element) in elements.into_iter().enumerate() {
+            this.borrow_mut()
+                .properties
+                .insert(JsValue::BigInt(index as i64), element);
+        }
+        CodeResult::Return(value(JsValue::Prototype(this)))
+    },
     shift, fn_direct,
     |_, this, _| {
         let this = this.borrow().unwrap_proto("Array.shift for this");
@@ -816,4 +880,47 @@ new_class! {
         }
         CodeResult::Normal(Rc::new(RefCell::new(JsValue::Undefined)))
     }
+}
+
+pub fn prebuild_array_static_methods(environment: Environment) {
+    let array_constructor = Prototype::find(environment.mem.clone(), &stringify!(Array).into())
+        .1
+        .borrow()
+        .unwrap_proto("Array static methods for Array");
+    let array_prototype = Prototype::find(environment.mem.clone(), &stringify!(Array).into())
+        .1
+        .borrow()
+        .unwrap_proto("Array static methods for prototype");
+    let function_prototype = Prototype::find(environment.mem.clone(), &stringify!(Function).into())
+        .1
+        .borrow()
+        .unwrap_proto("Array static methods for Function");
+    let is_array = new_runnable(
+        function_prototype,
+        "Array.isArray",
+        prebuild_runnable(
+            environment.clone(),
+            Box::new(move |_, _, [candidate]| {
+                let result = object_is_array(&candidate, &array_prototype);
+                CodeResult::Return(value(JsValue::Boolean(result)))
+            }),
+        ),
+    );
+    array_constructor
+        .borrow_mut()
+        .properties
+        .insert("isArray".into(), is_array);
+}
+
+fn object_is_array(
+    candidate: &Rc<RefCell<JsValue>>,
+    array_prototype: &Rc<RefCell<Prototype>>,
+) -> bool {
+    let JsValue::Prototype(candidate) = inline_borrow!(candidate.clone()) else {
+        return false;
+    };
+    matches!(
+        inline_borrow!(Prototype::find(candidate, &"__proto__".into()).1),
+        JsValue::Prototype(prototype) if Rc::ptr_eq(&prototype, array_prototype)
+    )
 }

@@ -41,7 +41,11 @@ fn to_uint32(value: &JsValue) -> u32 {
         JsValue::BigInt(value) => return *value as u32,
         JsValue::Number(value) => *value,
         JsValue::Boolean(value) => {
-            if *value { 1.0 } else { 0.0 }
+            if *value {
+                1.0
+            } else {
+                0.0
+            }
         }
         JsValue::Null => 0.0,
         JsValue::Undefined => f64::NAN,
@@ -234,7 +238,7 @@ pub struct Not {
 
 impl Expr for Not {
     fn compile(&self, env: Environment) -> Vec<Code> {
-        let expr = self.expr.compile(env);
+        let expr = self.expr.compile_reference(env);
         vec![Box::new(move |env, _| {
             let value = handle_return!(run_sub(&expr, env, &mut CodeIndex::new()));
             CodeResult::Normal(Rc::new(RefCell::new(JsValue::Boolean(
@@ -318,7 +322,21 @@ impl Expr for Delete {
                     return CodeResult::Normal(Rc::new(RefCell::new(JsValue::Boolean(true))));
                 }
             };
-            object.borrow_mut().properties.remove(&inline_borrow!(key));
+            let key = inline_borrow!(key);
+            if !object.borrow().properties.contains_key(&key) {
+                return CodeResult::Normal(Rc::new(RefCell::new(JsValue::Boolean(true))));
+            }
+            if object
+                .borrow()
+                .property_descriptors
+                .get(&key)
+                .is_some_and(|descriptor| !descriptor.configurable)
+            {
+                return CodeResult::Normal(Rc::new(RefCell::new(JsValue::Boolean(false))));
+            }
+            object.borrow_mut().properties.remove(&key);
+            object.borrow_mut().property_descriptors.remove(&key);
+            object.borrow_mut().non_enumerable.remove(&key);
             CodeResult::Normal(Rc::new(RefCell::new(JsValue::Boolean(true))))
         })]
     }
@@ -532,17 +550,13 @@ impl Expr for Operator {
                     (JsValue::BigInt(left), JsValue::BigInt(right)) => {
                         JsValue::BigInt(left & right)
                     }
-                    (left, right) => {
-                        JsValue::Number((to_int32(&left) & to_int32(&right)) as f64)
-                    }
+                    (left, right) => JsValue::Number((to_int32(&left) & to_int32(&right)) as f64),
                 },
                 BinaryOp::BinOr => match (l, r) {
                     (JsValue::BigInt(left), JsValue::BigInt(right)) => {
                         JsValue::BigInt(left | right)
                     }
-                    (left, right) => {
-                        JsValue::Number((to_int32(&left) | to_int32(&right)) as f64)
-                    }
+                    (left, right) => JsValue::Number((to_int32(&left) | to_int32(&right)) as f64),
                 },
                 BinaryOp::LogAnd => JsValue::Boolean(l.is_truthy() && r.is_truthy()),
                 BinaryOp::LogOr => JsValue::Boolean(l.is_truthy() || r.is_truthy()),
@@ -551,33 +565,31 @@ impl Expr for Operator {
                     (JsValue::BigInt(left), JsValue::BigInt(right)) => {
                         JsValue::BigInt(left ^ right)
                     }
-                    (left, right) => {
-                        JsValue::Number((to_int32(&left) ^ to_int32(&right)) as f64)
-                    }
+                    (left, right) => JsValue::Number((to_int32(&left) ^ to_int32(&right)) as f64),
                 },
                 BinaryOp::ShiftL => match (l, r) {
                     (JsValue::BigInt(left), JsValue::BigInt(right)) => {
                         JsValue::BigInt(left.wrapping_shl((right as u32) & 63))
                     }
-                    (left, right) => JsValue::Number(
-                        to_int32(&left).wrapping_shl(to_uint32(&right) & 31) as f64,
-                    ),
+                    (left, right) => {
+                        JsValue::Number(to_int32(&left).wrapping_shl(to_uint32(&right) & 31) as f64)
+                    }
                 },
                 BinaryOp::ShiftR => match (l, r) {
                     (JsValue::BigInt(left), JsValue::BigInt(right)) => {
                         JsValue::BigInt(left >> ((right as u32) & 63))
                     }
-                    (left, right) => JsValue::Number(
-                        (to_int32(&left) >> (to_uint32(&right) & 31)) as f64,
-                    ),
+                    (left, right) => {
+                        JsValue::Number((to_int32(&left) >> (to_uint32(&right) & 31)) as f64)
+                    }
                 },
                 BinaryOp::ShiftRU => match (l, r) {
                     (JsValue::BigInt(left), JsValue::BigInt(right)) => {
                         JsValue::BigInt(((left as u32) >> ((right as u32) & 31)) as i64)
                     }
-                    (left, right) => JsValue::Number(
-                        (to_uint32(&left) >> (to_uint32(&right) & 31)) as f64,
-                    ),
+                    (left, right) => {
+                        JsValue::Number((to_uint32(&left) >> (to_uint32(&right) & 31)) as f64)
+                    }
                 },
             };
             let out = Rc::new(RefCell::new(value));

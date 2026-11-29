@@ -26,7 +26,7 @@ pub use parser::parser::{CustomCode, CustomExpression, Parser, ParserExtensions}
 pub use prebuild::array::new_array;
 pub use prebuild::console::default_console_config;
 pub use prebuild::promise::{rejected_promise, resolved_promise};
-pub use prototype::Prototype;
+pub use prototype::{PropertyDescriptor, Prototype};
 pub use runnable::*;
 
 pub use parser::ast as parser_ast;
@@ -150,6 +150,7 @@ mod tests;
 
 use crate::prebuild::{
     array::prebuild_array,
+    collection::prebuild_collections,
     console::prebuild_console,
     date::prebuild_date,
     error::{prebuild_error, prebuild_syntax_error, prebuild_type_error, prebuild_uri_error},
@@ -159,8 +160,9 @@ use crate::prebuild::{
     prebuild_runnable, prebuild_runnable_direct,
     regex::prebuild_regex,
     string::prebuild_string,
-    symbol::prebuild_symbol,
+    symbol::{prebuild_symbol, prebuild_symbol_registry},
     uri::prebuild_uri,
+    url_search_params::prebuild_url_search_params,
 };
 
 #[macro_export]
@@ -192,6 +194,259 @@ const CONSTRUCTOR_NAME: &str = "constructor";
 pub(crate) const PRIMITIVE_BOX_MARKER: &str = "__red_js_primitive_box__";
 pub(crate) const PRIMITIVE_BOX_VALUE: &str = "__red_js_primitive_value__";
 
+fn descriptor_field(
+    descriptor: &Rc<RefCell<Prototype>>,
+    name: &str,
+) -> Option<Rc<RefCell<JsValue>>> {
+    descriptor.borrow().properties.get(&name.into()).cloned()
+}
+
+fn descriptor_boolean(descriptor: &Rc<RefCell<Prototype>>, name: &str) -> bool {
+    Prototype::find(descriptor.clone(), &name.into())
+        .1
+        .borrow()
+        .is_truthy()
+}
+
+fn descriptor_error(message: &str) -> CodeResult {
+    CodeResult::Error(Rc::new(RefCell::new(JsValue::String(message.to_owned()))))
+}
+
+fn descriptor_accessor_value(
+    descriptor: &Rc<RefCell<Prototype>>,
+    name: &str,
+) -> Result<Option<Rc<RefCell<JsValue>>>, &'static str> {
+    let Some(value) = descriptor_field(descriptor, name) else {
+        return Ok(None);
+    };
+    if matches!(inline_borrow!(value.clone()), JsValue::Undefined) {
+        return Ok(None);
+    }
+    if Prototype::callable_object(&value).is_some() {
+        Ok(Some(value))
+    } else {
+        Err("accessor must be callable or undefined")
+    }
+}
+
+fn same_value(left: &Rc<RefCell<JsValue>>, right: &Rc<RefCell<JsValue>>) -> bool {
+    let left = inline_borrow!(left.clone());
+    let right = inline_borrow!(right.clone());
+    match (&left, &right) {
+        (JsValue::Prototype(left), JsValue::Prototype(right)) => Rc::ptr_eq(left, right),
+        _ => left == right,
+    }
+}
+
+fn same_optional_value(
+    left: Option<&Rc<RefCell<JsValue>>>,
+    right: Option<&Rc<RefCell<JsValue>>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => same_value(left, right),
+        _ => false,
+    }
+}
+
+fn define_property(
+    target: Rc<RefCell<Prototype>>,
+    key: JsValue,
+    descriptor: Rc<RefCell<Prototype>>,
+) -> CodeResult {
+    let has_getter = descriptor_field(&descriptor, "get").is_some();
+    let has_setter = descriptor_field(&descriptor, "set").is_some();
+    let has_value = descriptor_field(&descriptor, "value").is_some();
+    let has_writable = descriptor_field(&descriptor, "writable").is_some();
+    let has_accessor = has_getter || has_setter;
+    let has_data = has_value || has_writable;
+    if has_accessor && has_data {
+        return descriptor_error("descriptor cannot mix data and accessor properties");
+    }
+
+    let existing = target.borrow().properties.get(&key).cloned();
+    let old_descriptor = target.borrow().property_descriptors.get(&key).cloned();
+    let old_accessor = old_descriptor
+        .as_ref()
+        .is_some_and(|descriptor| descriptor.accessor);
+    let accessor = if has_accessor {
+        true
+    } else if has_data {
+        false
+    } else {
+        old_accessor
+    };
+    let old_enumerable = existing.is_some() && !target.borrow().non_enumerable.contains(&key);
+    let enumerable = if descriptor_field(&descriptor, "enumerable").is_some() {
+        descriptor_boolean(&descriptor, "enumerable")
+    } else {
+        old_enumerable
+    };
+    let configurable = if descriptor_field(&descriptor, "configurable").is_some() {
+        descriptor_boolean(&descriptor, "configurable")
+    } else {
+        old_descriptor
+            .as_ref()
+            .map_or(existing.is_some(), |descriptor| descriptor.configurable)
+    };
+    let writable = if accessor {
+        false
+    } else if has_writable {
+        descriptor_boolean(&descriptor, "writable")
+    } else if old_accessor {
+        false
+    } else {
+        old_descriptor
+            .as_ref()
+            .map_or(existing.is_some(), |descriptor| descriptor.writable)
+    };
+    let getter = if accessor {
+        if has_getter {
+            match descriptor_accessor_value(&descriptor, "get") {
+                Ok(getter) => getter,
+                Err(message) => return descriptor_error(message),
+            }
+        } else {
+            old_descriptor
+                .as_ref()
+                .filter(|descriptor| descriptor.accessor)
+                .and_then(|descriptor| descriptor.getter.clone())
+        }
+    } else {
+        None
+    };
+    let setter = if accessor {
+        if has_setter {
+            match descriptor_accessor_value(&descriptor, "set") {
+                Ok(setter) => setter,
+                Err(message) => return descriptor_error(message),
+            }
+        } else {
+            old_descriptor
+                .as_ref()
+                .filter(|descriptor| descriptor.accessor)
+                .and_then(|descriptor| descriptor.setter.clone())
+        }
+    } else {
+        None
+    };
+    let property_value = if accessor {
+        Rc::new(RefCell::new(JsValue::Undefined))
+    } else if has_value {
+        descriptor_field(&descriptor, "value").expect("present value descriptor")
+    } else if old_accessor {
+        Rc::new(RefCell::new(JsValue::Undefined))
+    } else {
+        existing
+            .clone()
+            .unwrap_or_else(|| Rc::new(RefCell::new(JsValue::Undefined)))
+    };
+    let next_descriptor = PropertyDescriptor {
+        accessor,
+        getter,
+        setter,
+        writable,
+        configurable,
+    };
+
+    if let Some(old) = old_descriptor.as_ref().filter(|old| !old.configurable) {
+        let changes_accessor = old.accessor != next_descriptor.accessor;
+        let changes_getter = has_getter
+            && !same_optional_value(old.getter.as_ref(), next_descriptor.getter.as_ref());
+        let changes_setter = has_setter
+            && !same_optional_value(old.setter.as_ref(), next_descriptor.setter.as_ref());
+        let changes_value = has_value
+            && existing
+                .as_ref()
+                .is_some_and(|existing| !same_value(existing, &property_value));
+        if configurable
+            || enumerable != old_enumerable
+            || changes_accessor
+            || changes_getter
+            || changes_setter
+            || (!old.accessor && !old.writable && (writable || changes_value))
+        {
+            return descriptor_error("cannot redefine a non-configurable property");
+        }
+    }
+
+    let mut target_properties = target.borrow_mut();
+    if enumerable {
+        target_properties.non_enumerable.remove(&key);
+    } else {
+        target_properties.non_enumerable.insert(key.clone());
+    }
+    target_properties
+        .properties
+        .insert(key.clone(), property_value);
+    target_properties
+        .property_descriptors
+        .insert(key, next_descriptor);
+    drop(target_properties);
+    CodeResult::Return(Rc::new(RefCell::new(JsValue::Prototype(target))))
+}
+
+fn object_assign(environment: Environment, arguments: Vec<Rc<RefCell<JsValue>>>) -> CodeResult {
+    let Some(target) = arguments.first().cloned() else {
+        return descriptor_error("Object.assign requires a target");
+    };
+    let JsValue::Prototype(target_object) = inline_borrow!(target.clone()) else {
+        return descriptor_error("Object.assign target must be an object");
+    };
+
+    for source in arguments.into_iter().skip(1) {
+        let JsValue::Prototype(source_object) = inline_borrow!(source.clone()) else {
+            continue;
+        };
+        let keys = {
+            let source = source_object.borrow();
+            source
+                .properties
+                .keys()
+                .filter(|key| *key != &PROTO_NAME.into() && !source.non_enumerable.contains(*key))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for key in keys {
+            let mut property_value = Prototype::find(source_object.clone(), &key).1;
+            let descriptor = source_object
+                .borrow()
+                .property_descriptors
+                .get(&key)
+                .cloned();
+            if let Some(descriptor) = descriptor.filter(|descriptor| descriptor.accessor) {
+                property_value = if let Some(getter) = descriptor.getter {
+                    let Some(getter) = Prototype::callable_object(&getter) else {
+                        return descriptor_error("Object.assign source getter is not callable");
+                    };
+                    match run_function_object(
+                        getter,
+                        Rc::new(RefCell::new(JsValue::Prototype(source_object.clone()))),
+                        Vec::new(),
+                        environment.logger.clone(),
+                    ) {
+                        CodeResult::Return(value) => value,
+                        CodeResult::Error(error) => return CodeResult::Error(error),
+                        _ => Rc::new(RefCell::new(JsValue::Undefined)),
+                    }
+                } else {
+                    Rc::new(RefCell::new(JsValue::Undefined))
+                };
+            }
+            match crate::parser::expr::assign_property(
+                &environment,
+                target_object.clone(),
+                Rc::new(RefCell::new(key)),
+                property_value,
+            ) {
+                CodeResult::Error(error) => return CodeResult::Error(error),
+                _ => {}
+            }
+        }
+    }
+    CodeResult::Return(target)
+}
+
 pub fn prebuild_prototypes(
     console_config: impl Fn(Environment) -> Rc<RefCell<Prototype>>,
     logger: Rc<RefCell<dyn Logger>>,
@@ -199,6 +454,7 @@ pub fn prebuild_prototypes(
     let object = Rc::new(RefCell::new(Prototype {
         name: Some("Object"),
         properties: HashMap::from([(PROTO_NAME.into(), Rc::new(RefCell::new(JsValue::Null)))]),
+        property_descriptors: HashMap::new(),
         non_enumerable: std::collections::HashSet::new(),
         formating: false,
     }));
@@ -222,6 +478,7 @@ pub fn prebuild_prototypes(
                     Rc::new(RefCell::new(JsValue::Prototype(function.clone()))),
                 ),
             ]),
+            property_descriptors: HashMap::new(),
             non_enumerable: std::collections::HashSet::new(),
             formating: false,
         })),
@@ -276,17 +533,37 @@ pub fn prebuild_prototypes(
                     let Some(property) = target.borrow().properties.get(&key).cloned() else {
                         return CodeResult::Return(Rc::new(RefCell::new(JsValue::Undefined)));
                     };
-                    let writable = !matches!(key, JsValue::String(ref key) if key == "name" || key == "length");
+                    let metadata = target.borrow().property_descriptors.get(&key).cloned();
                     let enumerable = !target.borrow().non_enumerable.contains(&key);
+                    let configurable = metadata.as_ref().map_or(true, |descriptor| descriptor.configurable);
+                    let mut descriptor_properties = vec![
+                        ("enumerable".into(), Rc::new(RefCell::new(JsValue::Boolean(enumerable)))),
+                        ("configurable".into(), Rc::new(RefCell::new(JsValue::Boolean(configurable)))),
+                    ];
+                    if let Some(metadata) = metadata.as_ref().filter(|descriptor| descriptor.accessor) {
+                        descriptor_properties.push((
+                            "get".into(),
+                            metadata.getter.clone().unwrap_or_else(|| Rc::new(RefCell::new(JsValue::Undefined))),
+                        ));
+                        descriptor_properties.push((
+                            "set".into(),
+                            metadata.setter.clone().unwrap_or_else(|| Rc::new(RefCell::new(JsValue::Undefined))),
+                        ));
+                    } else {
+                        let writable = metadata.as_ref().map_or(
+                            !matches!(key, JsValue::String(ref key) if key == "name" || key == "length"),
+                            |descriptor| descriptor.writable,
+                        );
+                        descriptor_properties.push(("value".into(), property));
+                        descriptor_properties.push((
+                            "writable".into(),
+                            Rc::new(RefCell::new(JsValue::Boolean(writable))),
+                        ));
+                    }
                     let descriptor = Prototype::new_child(
                         descriptor_object.clone(),
                         None,
-                        [
-                            ("value".into(), property),
-                            ("writable".into(), Rc::new(RefCell::new(JsValue::Boolean(writable)))),
-                            ("enumerable".into(), Rc::new(RefCell::new(JsValue::Boolean(enumerable)))),
-                            ("configurable".into(), Rc::new(RefCell::new(JsValue::Boolean(true)))),
-                        ],
+                        descriptor_properties,
                     );
                     descriptor.borrow_mut().properties.remove(&PROTO_NAME.into());
                     CodeResult::Return(Rc::new(RefCell::new(JsValue::Prototype(descriptor))))
@@ -314,44 +591,58 @@ pub fn prebuild_prototypes(
                             "Object.defineProperty descriptor must be an object".to_owned(),
                         ))));
                     };
-                    if ["get", "set", "writable", "configurable"]
-                        .iter()
-                        .any(|name| descriptor.borrow().properties.contains_key(&(*name).into()))
-                    {
-                        return CodeResult::Error(Rc::new(RefCell::new(JsValue::String(
-                            "Object.defineProperty supports value and enumerable descriptors only"
-                                .to_owned(),
-                        ))));
-                    }
-                    let key = inline_borrow!(key);
-                    let existing = target.borrow().properties.get(&key).cloned();
-                    let property_value =
-                        if descriptor.borrow().properties.contains_key(&"value".into()) {
-                            Prototype::find(descriptor.clone(), &"value".into()).1
-                        } else {
-                            existing
-                                .clone()
-                                .unwrap_or_else(|| Rc::new(RefCell::new(JsValue::Undefined)))
-                        };
-                    let enumerable = if descriptor
-                        .borrow()
-                        .properties
-                        .contains_key(&"enumerable".into())
-                    {
-                        Prototype::find(descriptor, &"enumerable".into())
-                            .1
-                            .borrow()
-                            .is_truthy()
-                    } else {
-                        existing.is_some() && !target.borrow().non_enumerable.contains(&key)
+                    define_property(target, inline_borrow!(key), descriptor)
+                }),
+            ),
+        ),
+    );
+
+    object.borrow_mut().properties.insert(
+        "assign".into(),
+        new_builtin_runnable_with_object(
+            function.clone(),
+            object.clone(),
+            "Object.assign",
+            prebuild_runnable_direct(
+                env.clone(),
+                Box::new(|environment, _, arguments| object_assign(environment, arguments)),
+            ),
+        ),
+    );
+
+    object.borrow_mut().properties.insert(
+        "keys".into(),
+        new_runnable_with_object(
+            function.clone(),
+            object.clone(),
+            "Object.keys",
+            prebuild_runnable(
+                env.clone(),
+                Box::new(|env, _, [value]| {
+                    let JsValue::Prototype(target) = inline_borrow!(value) else {
+                        return CodeResult::Return(Rc::new(RefCell::new(JsValue::Undefined)));
                     };
-                    if enumerable {
-                        target.borrow_mut().non_enumerable.remove(&key);
-                    } else {
-                        target.borrow_mut().non_enumerable.insert(key.clone());
-                    }
-                    target.borrow_mut().properties.insert(key, property_value);
-                    CodeResult::Return(Rc::new(RefCell::new(JsValue::Prototype(target))))
+                    let keys = {
+                        let target = target.borrow();
+                        target
+                            .properties
+                            .keys()
+                            .filter_map(|key| match key {
+                                JsValue::String(key)
+                                    if key != PROTO_NAME
+                                        && !target.non_enumerable.contains(&key.as_str().into()) =>
+                                {
+                                    Some(Rc::new(RefCell::new(JsValue::String(key.clone()))))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    let array = Prototype::find(env.mem.clone(), &stringify!(Array).into())
+                        .1
+                        .borrow()
+                        .unwrap_proto("Object.keys for Array");
+                    CodeResult::Return(new_array(array, keys, env.logger))
                 }),
             ),
         ),
@@ -588,7 +879,71 @@ pub fn prebuild_prototypes(
         ),
     );
 
+    function.borrow_mut().properties.insert(
+        "apply".into(),
+        new_runnable_with_object(
+            function.clone(),
+            object.clone(),
+            "Function.apply",
+            prebuild_runnable_direct(
+                env.clone(),
+                Box::new(|env, this, arguments| {
+                    let Some(function) = Prototype::callable_object(&this) else {
+                        return CodeResult::Error(Rc::new(RefCell::new(JsValue::String(
+                            "Function.apply receiver is not callable".to_owned(),
+                        ))));
+                    };
+                    let this_argument = arguments
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(RefCell::new(JsValue::Undefined)));
+                    let parameters = match arguments
+                        .get(1)
+                        .map(|value| inline_borrow!(value.clone()))
+                    {
+                        None | Some(JsValue::Undefined) | Some(JsValue::Null) => Vec::new(),
+                        Some(JsValue::String(string)) => string
+                            .chars()
+                            .map(|character| {
+                                Rc::new(RefCell::new(JsValue::String(character.to_string())))
+                            })
+                            .collect(),
+                        Some(JsValue::Prototype(array_like)) => {
+                            let length = Prototype::find(array_like.clone(), &"length".into()).1;
+                            let length = match inline_borrow!(length) {
+                                JsValue::BigInt(length) if length > 0 => length as usize,
+                                JsValue::Number(length) if length.is_finite() && length > 0.0 => {
+                                    (length.floor() as usize).min(1_000_000)
+                                }
+                                JsValue::String(length) => {
+                                    length.parse::<usize>().unwrap_or(0).min(1_000_000)
+                                }
+                                _ => 0,
+                            };
+                            (0..length)
+                                .map(|index| {
+                                    Prototype::find(
+                                        array_like.clone(),
+                                        &JsValue::BigInt(index as i64),
+                                    )
+                                    .1
+                                })
+                                .collect()
+                        }
+                        Some(_) => {
+                            return CodeResult::Error(Rc::new(RefCell::new(JsValue::String(
+                                "Function.apply arguments must be array-like".to_owned(),
+                            ))));
+                        }
+                    };
+                    run_function_object(function, this_argument, parameters, env.logger.clone())
+                }),
+            ),
+        ),
+    );
+
     prebuild_symbol(env.clone());
+    prebuild_symbol_registry(env.clone());
     let symbol = Prototype::find(env.mem.clone(), &stringify!(Symbol).into())
         .1
         .borrow()
@@ -674,6 +1029,8 @@ pub fn prebuild_prototypes(
     );
     prebuild_iterator(env.clone());
     prebuild_array(env.clone());
+    prebuild_collections(env.clone());
+    prebuild_url_search_params(env.clone());
     let array = Prototype::find(env.mem.clone(), &stringify!(Array).into())
         .1
         .borrow()
@@ -682,6 +1039,7 @@ pub fn prebuild_prototypes(
         PROTOTYPE_NAME.into(),
         Rc::new(RefCell::new(JsValue::Prototype(array.clone()))),
     );
+    prebuild::array::prebuild_array_static_methods(env.clone());
     prebuild_date(env.clone());
     prebuild_string(env.clone());
     prebuild_number(env.clone());

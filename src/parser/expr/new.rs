@@ -87,6 +87,7 @@ impl New {
 impl Expr for New {
     fn compile(&self, env: Environment) -> Vec<Code> {
         let constructor = self.constructor.compile(env.clone());
+        let constructor_expression = format!("{:?}", self.constructor);
         let args: Vec<Vec<Code>> = self
             .args
             .iter()
@@ -96,10 +97,12 @@ impl Expr for New {
             env.logger
                 .borrow_mut()
                 .logln_str(LogLevel::Trace, "Entering Expr::New");
-            let mut class =
-                handle_return!(run_sub(&constructor, env.clone(), &mut CodeIndex::new()))
-                    .borrow()
-                    .unwrap_proto("expr::New for constructor");
+            let constructor_value =
+                handle_return!(run_sub(&constructor, env.clone(), &mut CodeIndex::new()));
+            let mut class = match inline_borrow!(constructor_value.clone()) {
+                JsValue::Prototype(class) => class,
+                value => panic!("expr::New for {constructor_expression} with value of {value:?}"),
+            };
             let constructor = if Prototype::opt_find(class.clone(), &RUNNABLE.into()).is_some() {
                 let constructor = class.clone();
                 class = inline_borrow!(Prototype::find(class.clone(), &PROTOTYPE_NAME.into()).1)

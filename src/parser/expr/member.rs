@@ -2,7 +2,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     Code, CodeIndex, CodeResult, Environment, JsValue, LogLevel, PRIMITIVE_BOX_MARKER,
-    PRIMITIVE_BOX_VALUE, Prototype, handle_return, inline_borrow, parser::expr::Expr, run_sub,
+    PRIMITIVE_BOX_VALUE, Prototype, handle_return, inline_borrow, parser::expr::Expr,
+    run_function_object, run_sub,
 };
 
 fn string_member(value: &str, key: &crate::JsValue) -> crate::JsValue {
@@ -38,6 +39,18 @@ pub struct Member {
 
 impl Expr for Member {
     fn compile(&self, env: Environment) -> Vec<Code> {
+        let reference = self.compile_reference(env.clone());
+        vec![Box::new(move |env, _| {
+            match run_sub(&reference, env.clone(), &mut CodeIndex::new()) {
+                CodeResult::NormalMember(value, object, key) => {
+                    read_member_value(&env, value, object, key)
+                }
+                result => result,
+            }
+        })]
+    }
+
+    fn compile_reference(&self, env: Environment) -> Vec<Code> {
         let obj = self.object.compile(env.clone());
         let prop = self.property.compile(env);
         let expression = format!("{self:?}");
@@ -77,8 +90,7 @@ impl Expr for Member {
                     CodeResult::NormalMember(out, boxed, key)
                 }
                 value => {
-                    value.unwrap_proto("expr::Member for obj");
-                    unreachable!()
+                    panic!("expr::Member {expression} for obj with value of {value:?}")
                 }
             }
         })]
@@ -96,6 +108,40 @@ impl Expr for Member {
 
     fn is_optional_chain(&self) -> bool {
         self.object.is_optional_chain()
+    }
+}
+
+pub(crate) fn read_member_value(
+    environment: &Environment,
+    property: Rc<RefCell<JsValue>>,
+    receiver: Rc<RefCell<Prototype>>,
+    key: Rc<RefCell<JsValue>>,
+) -> CodeResult {
+    let Some((_, descriptor)) =
+        Prototype::find_descriptor(receiver.clone(), &inline_borrow!(key.clone()))
+    else {
+        return CodeResult::NormalMember(property, receiver, key);
+    };
+    if !descriptor.accessor {
+        return CodeResult::NormalMember(property, receiver, key);
+    }
+    let Some(getter) = descriptor.getter else {
+        return CodeResult::NormalMember(Rc::new(RefCell::new(JsValue::Undefined)), receiver, key);
+    };
+    let Some(getter) = Prototype::callable_object(&getter) else {
+        return CodeResult::Error(Rc::new(RefCell::new(JsValue::String(
+            "property getter is not callable".to_owned(),
+        ))));
+    };
+    match run_function_object(
+        getter,
+        Rc::new(RefCell::new(JsValue::Prototype(receiver.clone()))),
+        Vec::new(),
+        environment.logger.clone(),
+    ) {
+        CodeResult::Return(value) => CodeResult::NormalMember(value, receiver, key),
+        CodeResult::Error(error) => CodeResult::Error(error),
+        result => result,
     }
 }
 

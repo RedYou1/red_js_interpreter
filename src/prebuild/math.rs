@@ -86,5 +86,9 @@ new_class! {
             JsValue::Number(n) => JsValue::Number(n.sqrt()),
             _ => JsValue::BigInt(0)
         })))
+    },
+    random, fn,
+    |_, _, []| {
+        CodeResult::Return(Rc::new(RefCell::new(JsValue::Number(rand::random::<f64>()))))
     };
 }
