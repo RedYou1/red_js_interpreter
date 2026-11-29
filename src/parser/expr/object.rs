@@ -2,8 +2,8 @@ use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
 use super::{expand_spread, infer_anonymous_function_name};
 use crate::{
-    Code, CodeIndex, CodeResult, Environment, JsValue, LogLevel, Prototype, inline_borrow,
-    new_array,
+    Code, CodeIndex, CodeResult, Environment, JsValue, LogLevel, PropertyDescriptor, Prototype,
+    inline_borrow, new_array,
     parser::{
         expr::{self, Expr},
         lexer::Token,
@@ -144,8 +144,11 @@ fn parse_binding_property(parser: &mut Parser) -> BindingProperty {
             }
             _ => parser.expect_ident(),
         }
-    } else if matches!(property_token, Token::Ident(_))
-        && matches!(Token::from_keyword(property.clone()), Token::Ident(_))
+    } else if matches!(property_token, Token::Ident(_) | Token::Of)
+        && matches!(
+            Token::from_keyword(property.clone()),
+            Token::Ident(_) | Token::Of
+        )
     {
         property.clone()
     } else {
@@ -578,25 +581,71 @@ fn has_iterator_method(environment: &Environment, object: &Rc<RefCell<Prototype>
         && Prototype::opt_find(object.clone(), &iterator).is_some()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObjectPropertyKind {
+    Data,
+    Getter,
+    Setter,
+}
+
+#[derive(Debug)]
+pub struct ObjectProperty {
+    key: Box<dyn Expr>,
+    value: Box<dyn Expr>,
+    kind: ObjectPropertyKind,
+}
+
 #[derive(Debug)]
 pub struct Object {
-    pub properties: Vec<(Box<dyn Expr>, Box<dyn Expr>)>,
+    pub properties: Vec<ObjectProperty>,
+}
+
+fn parse_object_key(parser: &mut Parser) -> Box<dyn Expr> {
+    if let Token::Ident(value) = &parser.tokens()[parser.index()] {
+        let key = Box::new(expr::ConstString { s: value.clone() });
+        parser.bump();
+        key
+    } else {
+        parser.parse_primary()
+    }
+}
+
+fn parse_accessor(parser: &mut Parser) -> Option<ObjectProperty> {
+    let kind = match &parser.tokens()[parser.index()] {
+        Token::Ident(name) if name == "get" => ObjectPropertyKind::Getter,
+        Token::Ident(name) if name == "set" => ObjectPropertyKind::Setter,
+        _ => return None,
+    };
+    let key_token = parser.tokens().get(parser.index() + 1)?;
+    if !matches!(
+        key_token,
+        Token::Ident(_) | Token::Str(_) | Token::Number(_) | Token::BigInt(_)
+    ) || parser.tokens().get(parser.index() + 2) != Some(&Token::LParen)
+    {
+        return None;
+    }
+
+    parser.bump();
+    let key = parse_object_key(parser);
+    let value = Box::new(expr::FunctionDecl::parse(parser, false));
+    Some(ObjectProperty { key, value, kind })
 }
 
 impl Object {
     pub fn parse(parser: &mut Parser) -> Self {
         parser.bump();
-        let mut properties: Vec<(Box<dyn Expr>, Box<dyn Expr>)> = Vec::new();
+        let mut properties = Vec::new();
         while !matches!(parser.tokens()[parser.index()], Token::RBrace | Token::Eof) {
             if parser.tokens()[parser.index()] == Token::Spread {
                 parser.bump();
                 let source = Box::new(parser.parse_expression(false));
-                properties.push((
-                    Box::new(expr::ConstString {
+                properties.push(ObjectProperty {
+                    key: Box::new(expr::ConstString {
                         s: OBJECT_SPREAD_MARKER.to_owned(),
                     }),
-                    source,
-                ));
+                    value: source,
+                    kind: ObjectPropertyKind::Data,
+                });
                 if parser.tokens()[parser.index()] == Token::Comma {
                     parser.bump();
                 }
@@ -608,24 +657,32 @@ impl Object {
             } else {
                 false
             };
-            let key: Box<dyn Expr> = if let Token::Ident(value) = &parser.tokens()[parser.index()] {
-                let key = Box::new(expr::ConstString { s: value.clone() });
-                parser.bump();
-                key
-            } else {
-                //false
-                parser.parse_primary()
-            };
+            if !start && let Some(accessor) = parse_accessor(parser) {
+                properties.push(accessor);
+                if parser.tokens()[parser.index()] == Token::Comma {
+                    parser.bump();
+                }
+                continue;
+            }
+            let key = parse_object_key(parser);
             match parser.tokens()[parser.index()] {
                 Token::Colon => {
                     parser.bump();
                     let value = Box::new(parser.parse_expression(false));
-                    properties.push((key, value));
+                    properties.push(ObjectProperty {
+                        key,
+                        value,
+                        kind: ObjectPropertyKind::Data,
+                    });
                 }
                 Token::LParen => {
                     let mut func = expr::FunctionDecl::parse(parser, false);
                     func.generator = start;
-                    properties.push((key, Box::new(func)));
+                    properties.push(ObjectProperty {
+                        key,
+                        value: Box::new(func),
+                        kind: ObjectPropertyKind::Data,
+                    });
                 }
                 _ => {
                     parser.env.logger.borrow_mut().logln(LogLevel::Fatal, &|| {
@@ -662,10 +719,16 @@ impl Object {
 
 impl Expr for Object {
     fn compile(&self, env: Environment) -> Vec<Code> {
-        let elems: Vec<(Vec<Code>, Vec<Code>)> = self
+        let elems: Vec<(Vec<Code>, Vec<Code>, ObjectPropertyKind)> = self
             .properties
             .iter()
-            .map(|(key, value)| (key.compile(env.clone()), value.compile(env.clone())))
+            .map(|property| {
+                (
+                    property.key.compile(env.clone()),
+                    property.value.compile(env.clone()),
+                    property.kind,
+                )
+            })
             .collect();
         vec![Box::new(move |env, _| {
             env.logger
@@ -675,8 +738,8 @@ impl Expr for Object {
                 .1
                 .borrow()
                 .unwrap_proto("expr::Object for Object");
-            let mut props: Vec<(JsValue, Rc<RefCell<JsValue>>)> = Vec::new();
-            for (key, value) in elems.iter() {
+            let object = Prototype::new_child(object_proto, None, []);
+            for (key, value, kind) in elems.iter() {
                 let key_val = match run_sub(key, env.clone(), &mut CodeIndex::new()) {
                     CodeResult::Normal(res) => inline_borrow!(res),
                     CodeResult::NormalMember(res, _, _) => inline_borrow!(res),
@@ -687,25 +750,58 @@ impl Expr for Object {
                     CodeResult::NormalMember(res, _, _) => res,
                     e => return e,
                 };
-                if key_val == JsValue::String(OBJECT_SPREAD_MARKER.to_owned()) {
+                if *kind == ObjectPropertyKind::Getter || *kind == ObjectPropertyKind::Setter {
+                    let mut object = object.borrow_mut();
+                    object
+                        .properties
+                        .entry(key_val.clone())
+                        .or_insert_with(|| Rc::new(RefCell::new(JsValue::Undefined)));
+                    object.non_enumerable.remove(&key_val);
+                    let descriptor =
+                        object
+                            .property_descriptors
+                            .entry(key_val)
+                            .or_insert(PropertyDescriptor {
+                                accessor: true,
+                                getter: None,
+                                setter: None,
+                                writable: false,
+                                configurable: true,
+                            });
+                    match kind {
+                        ObjectPropertyKind::Getter => descriptor.getter = Some(value_val),
+                        ObjectPropertyKind::Setter => descriptor.setter = Some(value_val),
+                        ObjectPropertyKind::Data => unreachable!(),
+                    }
+                } else if key_val == JsValue::String(OBJECT_SPREAD_MARKER.to_owned()) {
                     let JsValue::Prototype(source) = inline_borrow!(value_val) else {
                         continue;
                     };
-                    let source = source.borrow();
-                    for (key, value) in &source.properties {
-                        if key != &"__proto__".into() && !source.non_enumerable.contains(key) {
-                            props.push((key.clone(), value.clone()));
-                        }
+                    let properties = {
+                        let source = source.borrow();
+                        source
+                            .properties
+                            .iter()
+                            .filter(|(key, _)| {
+                                *key != &"__proto__".into() && !source.non_enumerable.contains(*key)
+                            })
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect::<Vec<_>>()
+                    };
+                    let mut object = object.borrow_mut();
+                    for (key, value) in properties {
+                        object.property_descriptors.remove(&key);
+                        object.non_enumerable.remove(&key);
+                        object.properties.insert(key, value);
                     }
                 } else {
-                    props.push((key_val, value_val));
+                    let mut object = object.borrow_mut();
+                    object.property_descriptors.remove(&key_val);
+                    object.non_enumerable.remove(&key_val);
+                    object.properties.insert(key_val, value_val);
                 }
             }
-            let out = Rc::new(RefCell::new(JsValue::Prototype(Prototype::new_child(
-                object_proto,
-                None,
-                props,
-            ))));
+            let out = Rc::new(RefCell::new(JsValue::Prototype(object)));
             env.logger.borrow_mut().logln(LogLevel::Trace, &|| {
                 format!("Exiting Expr::Object result={:?}", out)
             });
@@ -717,7 +813,11 @@ impl Expr for Object {
             properties: self
                 .properties
                 .iter()
-                .map(|(a, b)| (a.duplicate(), b.duplicate()))
+                .map(|property| ObjectProperty {
+                    key: property.key.duplicate(),
+                    value: property.value.duplicate(),
+                    kind: property.kind,
+                })
                 .collect(),
         })
     }
@@ -725,7 +825,7 @@ impl Expr for Object {
     fn is_assignment_target(&self) -> bool {
         self.properties
             .iter()
-            .all(|(_, value)| value.is_assignment_pattern_element())
+            .all(|property| property.value.is_assignment_pattern_element())
     }
 }
 
@@ -737,6 +837,7 @@ pub struct Array {
 
 impl Expr for Array {
     fn compile(&self, env: Environment) -> Vec<Code> {
+        let expression = format!("{self:?}");
         let elems: Vec<Vec<Code>> = self
             .elems
             .iter()
@@ -754,7 +855,7 @@ impl Expr for Array {
             for elem in elems.iter() {
                 match run_sub(elem, env.clone(), &mut CodeIndex::new()) {
                     CodeResult::Normal(res) | CodeResult::NormalMember(res, _, _) => {
-                        if let Some(spread) = expand_spread(&res) {
+                        if let Some(spread) = expand_spread(&res, &expression) {
                             values.extend(spread);
                         } else {
                             values.push(res);

@@ -58,10 +58,7 @@ impl LoopExpr {
                 Token::Let | Token::Const | Token::Var
             ) || matches!(parser.tokens()[parser.index() + 1], Token::In | Token::Of)
             {
-                let lexical = matches!(
-                    parser.tokens()[parser.index()],
-                    Token::Let | Token::Const
-                );
+                let lexical = matches!(parser.tokens()[parser.index()], Token::Let | Token::Const);
                 if matches!(
                     parser.tokens()[parser.index()],
                     Token::Let | Token::Const | Token::Var
@@ -143,6 +140,7 @@ impl LoopExpr {
                                     args: Vec::new(),
                                 }),
                                 target: Box::new(expr::ConstString { s: name }),
+                                logical_operator: None,
                             }),
                             op: expr::BinaryOp::NotEq,
                             right: Box::new(expr::ConstObj {

@@ -25,7 +25,11 @@ fn to_uint16(value: &JsValue) -> u16 {
         JsValue::BigInt(value) => *value as f64,
         JsValue::Number(value) => *value,
         JsValue::Boolean(value) => {
-            if *value { 1.0 } else { 0.0 }
+            if *value {
+                1.0
+            } else {
+                0.0
+            }
         }
         JsValue::Null => 0.0,
         JsValue::Undefined => f64::NAN,

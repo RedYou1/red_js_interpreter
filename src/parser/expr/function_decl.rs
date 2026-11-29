@@ -1,7 +1,7 @@
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use crate::{
-    Code, CodeResult, Environment, LogLevel, Prototype, new_generator, new_runnable,
+    Code, CodeResult, Environment, JsValue, LogLevel, Prototype, new_generator, new_runnable,
     parser::{expr::Expr, lexer::Token, parser::Parser},
 };
 
@@ -12,6 +12,7 @@ pub struct FunctionDecl {
     pub excess: Option<String>,
     pub parameter_initializers: Vec<Box<dyn Expr>>,
     pub body: Rc<[Box<dyn Expr>]>,
+    pub var_names: Vec<String>,
     pub generator: bool,
     pub insert: bool,
     pub insert_if_absent: bool,
@@ -33,6 +34,9 @@ impl FunctionDecl {
         } else {
             "anonymous function"
         };
+        if insert && name != "anonymous function" {
+            parser.register_var(name.to_owned());
+        }
         parser.env.logger.borrow_mut().logln(LogLevel::Info, &|| {
             format!("Entering FunctionDecl::parse name={}", name)
         });
@@ -52,13 +56,16 @@ impl FunctionDecl {
         let mut parameter_initializers = Vec::new();
         let (params, excess) = parser.parse_function_parameters(&mut parameter_initializers);
         parser.skip_to(Token::LBrace);
+        parser.begin_function_scope();
         let body = Rc::from(parser.parse_block());
+        let var_names = parser.finish_function_scope();
         Self {
             name,
             params,
             excess,
             parameter_initializers,
             body,
+            var_names,
             generator,
             insert,
             insert_if_absent: false,
@@ -83,6 +90,7 @@ impl Expr for FunctionDecl {
             .map(|initializer| initializer.duplicate())
             .collect::<Vec<_>>();
         let body = self.body.clone();
+        let var_names = self.var_names.clone();
         let insert = self.insert;
         let insert_if_absent = self.insert_if_absent;
         let lexical_this = self.lexical_this;
@@ -112,10 +120,25 @@ impl Expr for FunctionDecl {
                 mem: my_mem.clone(),
                 logger: env.logger.clone(),
             };
-            let mut code: Vec<Code> = parameter_initializers
-                .iter()
-                .flat_map(|initializer| initializer.compile(function_environment.clone()))
-                .collect();
+            let mut code: Vec<Code> = Vec::new();
+            if !var_names.is_empty() {
+                let hoisted_vars = var_names.clone();
+                code.push(Box::new(move |env, _| {
+                    let mut scope = env.mem.borrow_mut();
+                    for name in &hoisted_vars {
+                        scope
+                            .properties
+                            .entry(name.as_str().into())
+                            .or_insert_with(|| Rc::new(RefCell::new(JsValue::Undefined)));
+                    }
+                    CodeResult::Normal(Rc::new(RefCell::new(JsValue::Undefined)))
+                }));
+            }
+            code.extend(
+                parameter_initializers
+                    .iter()
+                    .flat_map(|initializer| initializer.compile(function_environment.clone())),
+            );
             code.extend(
                 body.iter()
                     .flat_map(|stmt| stmt.compile(function_environment.clone())),
@@ -150,10 +173,7 @@ impl Expr for FunctionDecl {
                 let key = name.into();
                 let lexical_binding = env.mem.borrow().non_enumerable.contains(&key);
                 if !insert_if_absent || !lexical_binding {
-                    env.mem
-                        .borrow_mut()
-                        .properties
-                        .insert(key, js_func.clone());
+                    env.mem.borrow_mut().properties.insert(key, js_func.clone());
                 }
             }
             CodeResult::Normal(js_func.clone())
@@ -170,6 +190,7 @@ impl Expr for FunctionDecl {
                 .map(|initializer| initializer.duplicate())
                 .collect(),
             body: self.body.iter().map(|t| t.duplicate()).collect(),
+            var_names: self.var_names.clone(),
             generator: self.generator,
             insert: self.insert,
             insert_if_absent: self.insert_if_absent,

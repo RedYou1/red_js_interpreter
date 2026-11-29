@@ -1,6 +1,31 @@
 use crate::{assert_result_fn, assert_result_with_extentions, tests::*};
 use std::cell::Cell;
 
+fn assert_result_complete(source: &str, expected: &[&str]) {
+    let wanted = expected
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect::<Vec<_>>();
+    let mut data = AssertResultData {
+        wanted: &wanted,
+        current: 0,
+    };
+    let env = prebuild_prototypes_test(&mut Loggable::<i64> {
+        logger: &(append as fn(&mut i64, String)),
+        data: &mut data as *mut AssertResultData as i64,
+    });
+    let result = crate::parser::parse(source, env.clone()).compile_and_run(env);
+    assert!(
+        !matches!(result, crate::CodeResult::Error(_)),
+        "script returned an error: {result:?}"
+    );
+    assert_eq!(
+        data.current,
+        wanted.len(),
+        "not all expected output was produced"
+    );
+}
+
 #[test]
 fn custom_statement() {
     let executed = Rc::new(Cell::new(false));
@@ -30,6 +55,268 @@ fn custom_statement() {
     assert_result_with_extentions!("var i = 5;runCustom;console.log(i);", extensions, "8");
 
     assert!(executed.get());
+}
+
+#[test]
+fn test_logical_assignment_short_circuits_and_evaluates_target_once() {
+    assert_result_complete(
+        r#"
+    let target = { truthy: "keep", falsy: "", empty: null };
+    let targetCalls = 0;
+    let rightCalls = 0;
+    function getTarget() { targetCalls++; return target; }
+    function right() { rightCalls++; return "replace"; }
+    getTarget().truthy ||= right();
+    getTarget().falsy &&= right();
+    getTarget().empty ??= right();
+    console.log(target.truthy);
+    console.log(target.falsy);
+    console.log(target.empty);
+    console.log(targetCalls);
+    console.log(rightCalls);
+    "#,
+        &["keep", "", "replace", "3", "1"],
+    );
+}
+
+#[test]
+fn test_variable_declarations_support_multiple_declarators_and_patterns() {
+    assert_result_complete(
+        r#"
+        const first = 'a', second = 'b', { value, ...rest } = { value: 'c', extra: 'd' };
+        console.log(first + ':' + second + ':' + value + ':' + rest.extra);
+        "#,
+        &["a:b:c:d"],
+    );
+}
+
+#[test]
+fn test_of_is_a_contextual_identifier_outside_for_of() {
+    assert_result_complete("const of = 'ready'; console.log(of);", &["ready"]);
+}
+
+#[test]
+fn test_symbol_global_registry_preserves_identity_and_keys() {
+    assert_result_complete(
+        r#"
+        const first = Symbol['for']('shared');
+        const second = Symbol['for']('shared');
+        console.log(first === second);
+        console.log(Symbol.keyFor(first));
+        console.log(Symbol.keyFor(Symbol('local')));
+        "#,
+        &["true", "shared", "undefined"],
+    );
+}
+
+#[test]
+fn test_function_apply_uses_receiver_and_array_arguments() {
+    assert_result_complete(
+        r#"
+        function combine(left, right) { return this.prefix + left + right; }
+        const result = combine.apply({ prefix: 'value:' }, ['a', 'b']);
+        console.log(result);
+        "#,
+        &["value:ab"],
+    );
+}
+
+#[test]
+fn test_array_sort_supports_comparator_and_default_order() {
+    assert_result_complete(
+        r#"
+        const values = [[50, 'later'], [25, 'earlier']];
+        const sorted = values.sort((left, right) => left[0] - right[0]);
+        console.log(sorted === values);
+        console.log(sorted.map(entry => entry[1]).join(','));
+        console.log(['b', 'a', 'c'].sort().join(','));
+        "#,
+        &["true", "earlier,later", "a,b,c"],
+    );
+}
+
+#[test]
+fn test_object_assign_copies_sources_and_getter_values() {
+    assert_result_complete(
+        r#"
+        const target = { value: 'before' };
+        const source = {
+            get computed() { return 'getter'; }
+        };
+        const result = Object.assign(target, { value: 'after' }, source);
+        console.log(result === target);
+        console.log(target.value + ':' + target.computed);
+        "#,
+        &["true", "after:getter"],
+    );
+}
+
+#[test]
+fn test_set_and_weak_map_basic_operations() {
+    assert_result_complete(
+        r#"
+        const item = {};
+        const values = new Set([3, 1, 3]);
+        values.add(item);
+        const weak = new WeakMap();
+        weak.set(item, 'mapped');
+        console.log(values.has(3));
+        console.log(values.size);
+        console.log(values.has(item));
+        console.log(values.delete(1));
+        console.log(values.has(1));
+        console.log(weak.get(item));
+        console.log(weak.has(item));
+        console.log(weak.delete(item));
+        console.log(weak.has(item));
+        "#,
+        &[
+            "true", "3", "true", "true", "false", "mapped", "true", "true", "false",
+        ],
+    );
+}
+
+#[test]
+fn test_url_search_params_object_and_string_initializers() {
+    assert_result_complete(
+        r#"
+        const objectParams = new URLSearchParams({ key: 'public key', version: '7' });
+        console.log(objectParams.get('key'));
+        console.log(objectParams.toString().includes('key=public+key'));
+        const stringParams = new URLSearchParams('?x=one+two&x=three');
+        console.log(stringParams.get('x'));
+        console.log(stringParams.getAll('x').join(','));
+        stringParams.set('x', 'updated');
+        console.log(stringParams.toString());
+        "#,
+        &[
+            "public key",
+            "true",
+            "one two",
+            "one two,three",
+            "x=updated",
+        ],
+    );
+}
+
+#[test]
+fn test_spread_operand_includes_logical_fallback_expression() {
+    assert_result_complete(
+        r#"
+        const missing = undefined;
+        const values = [...missing || [], ...null ?? []];
+        console.log(values.length);
+        "#,
+        &["0"],
+    );
+}
+
+#[test]
+fn test_arrow_factory_with_default_parameter_and_object_methods() {
+    assert_result_complete(
+        r#"
+        const first = () => 'first',
+            createFilter = (options = {}) => {
+            let current;
+            return {
+                setup(value) { current = value; },
+                processEvent(event) { return current ? event.type : options.type; }
+            };
+        }, last = () => 'last';
+        const filter = createFilter({ type: 'default' });
+        filter.setup({ enabled: true });
+        console.log(first() + ':' + filter.processEvent({ type: 'custom' }) + ':' + last());
+        "#,
+        &["first:custom:last"],
+    );
+}
+
+#[test]
+fn test_super_constructor_uses_its_lexical_scope() {
+    assert_result_complete(
+        r#"
+        function helper(left, right) { return left + right; }
+        class Base {
+            constructor(options) { this.value = helper('base', ' scope'); }
+        }
+        class Derived extends Base {
+            constructor(options) {
+                var helper = options;
+                super(options);
+            }
+        }
+        console.log(new Derived({}).value);
+        "#,
+        &["base scope"],
+    );
+}
+
+#[test]
+fn test_var_binding_is_hoisted_before_its_initializer() {
+    assert_result_complete(
+        r#"
+        function n() { return 'outer'; }
+        function makeValue(options) {
+            const result = (n = options, { value: n.value });
+            var n;
+            return result.value;
+        }
+        console.log(makeValue({ value: 'local' }));
+        console.log(typeof n);
+        console.log(n());
+        "#,
+        &["local", "function", "outer"],
+    );
+}
+
+#[test]
+fn test_missing_function_arguments_shadow_outer_bindings() {
+    assert_result_complete(
+        r#"
+        function t() { return 'outer'; }
+        function platform(e, t) {
+            t = t || 'Win32';
+            return t.indexOf('Win32');
+        }
+        console.log(platform());
+        console.log(t());
+        "#,
+        &["0", "outer"],
+    );
+}
+
+#[test]
+fn test_variable_declaration_ternary_preserves_following_pattern() {
+    assert_result_complete(
+        r#"
+        const first = true ? 'a' : 'b', second = false ? first : 'c',
+            { value, ...rest } = { value: 'ready', extra: 'kept' };
+        console.log(first + ':' + second + ':' + value + ':' + rest.extra);
+        "#,
+        &["a:c:ready:kept"],
+    );
+}
+
+#[test]
+fn test_class_method_supports_mixed_destructuring_declarators() {
+    assert_result_complete(
+        r#"
+        class Scope {
+            getScopeData() { return { tags: 'ready', conversationId: 'kept' }; }
+            update(input) {
+                const first = typeof input === 'function' ? input(this) : input,
+                    second = true ? first : input,
+                    {
+                        tags, attributes, extra, user, contexts, level,
+                        fingerprint = [], propagationContext, conversationId
+                    } = second || {};
+                return tags + ':' + fingerprint.length + ':' + conversationId;
+            }
+        }
+        console.log(new Scope().update({ tags: 'ready', conversationId: 'kept' }));
+        "#,
+        &["ready:0:kept"],
+    );
 }
 
 assert_result_fn!(
@@ -294,6 +581,14 @@ assert_result_fn!(
     "8"
 );
 
+#[test]
+fn test_array_is_array_checks_array_prototype() {
+    assert_result_complete(
+        "console.log(Array.isArray([])); console.log(Array.isArray({ length: 0 })); console.log(Array.isArray('x'));",
+        &["true", "false", "false"],
+    );
+}
+
 assert_result_fn!(
     test_array_prototype_methods,
     r#"
@@ -374,6 +669,13 @@ assert_result_fn!(
     "false",
     "2"
 );
+#[test]
+fn test_math_random_returns_value_in_unit_interval() {
+    assert_result_complete(
+        "const random = Math.random(); console.log(random >= 0 && random < 1);",
+        &["true"],
+    );
+}
 
 assert_result_fn!(
     test_array_reverse,
@@ -432,11 +734,14 @@ assert_result_fn!(
     "3.5"
 );
 
-assert_result_fn!(
-    test_object_define_property_data_descriptors,
-    r#"
+#[test]
+fn test_object_define_property_data_descriptors() {
+    assert_result_complete(
+        r#"
     const target = {};
-    Object.defineProperty(target, "visible", { value: "yes", enumerable: true });
+    Object.defineProperty(target, "visible", {
+        value: "yes", enumerable: true, writable: true, configurable: true
+    });
     Object.defineProperty(target, "visible", { value: "still visible" });
     Object.defineProperty(target, "hidden", { value: "no" });
     console.log(target.visible);
@@ -444,19 +749,70 @@ assert_result_fn!(
     console.log(target.propertyIsEnumerable("visible"));
     console.log(target.propertyIsEnumerable("hidden"));
     console.log(Object.getOwnPropertyDescriptor(target, "visible").enumerable);
+    console.log(Object.getOwnPropertyDescriptor(target, "visible").writable);
+    console.log(Object.getOwnPropertyDescriptor(target, "visible").configurable);
+    console.log(Object.getOwnPropertyDescriptor(target, "hidden").writable);
+    console.log(Object.getOwnPropertyDescriptor(target, "hidden").configurable);
     console.log(Object.getOwnPropertyDescriptor(Math, "ceil").enumerable);
     console.log(Object.prototype.propertyIsEnumerable.call(Object, "prototype"));
     console.log(Object.prototype.propertyIsEnumerable("propertyIsEnumerable"));
     "#,
-    "still visible",
-    "no",
-    "true",
-    "false",
-    "true",
-    "false",
-    "false",
-    "false"
-);
+        &[
+            "still visible",
+            "no",
+            "true",
+            "false",
+            "true",
+            "true",
+            "true",
+            "false",
+            "false",
+            "false",
+            "false",
+            "false",
+        ],
+    );
+}
+
+#[test]
+fn test_object_define_property_accessor_descriptors() {
+    assert_result_complete(
+        r#"
+    const target = { value: "before" };
+    Object.defineProperty(target, "alias", {
+        enumerable: true,
+        get: function() { return this.value; },
+        set: function(next) { this.value = next; }
+    });
+    console.log(target.alias);
+    target.alias = "after";
+    console.log(target.alias);
+    const descriptor = Object.getOwnPropertyDescriptor(target, "alias");
+    console.log(typeof descriptor.get);
+    console.log(typeof descriptor.set);
+    console.log(descriptor.enumerable);
+    console.log(descriptor.configurable);
+    "#,
+        &["before", "after", "function", "function", "true", "false"],
+    );
+}
+
+#[test]
+fn test_object_literal_getter_and_setter_descriptors() {
+    assert_result_complete(
+        r#"
+        const target = {
+            value: 'before',
+            get alias() { return this.value; },
+            set alias(next) { this.value = next; }
+        };
+        console.log(target.alias);
+        target.alias = 'after';
+        console.log(target.alias);
+        "#,
+        &["before", "after"],
+    );
+}
 
 assert_result_fn!(
     test_synchronous_promise_chains_and_rejection,
@@ -1271,6 +1627,31 @@ assert_result_fn!(
 );
 
 assert_result_fn!(
+    test_comma_operator_in_return_preserves_last_value,
+    r#"
+    function getAttributionData() {
+        var result = {};
+        var experiment = null;
+        return experiment && (result = Object.assign(result, experiment)), result;
+    }
+    console.log(Object.keys(getAttributionData()).length);
+    "#,
+    "0"
+);
+
+assert_result_fn!(
+    test_function_returns_local_object,
+    r#"
+    function getValue() {
+        var result = { ready: true };
+        return result;
+    }
+    console.log(getValue() === undefined);
+    "#,
+    "false"
+);
+
+assert_result_fn!(
     test_comma_operator_in_for_loop,
     r#"
     for (let i = 0, j = 5; i < 3; i++, j--) {
@@ -1602,6 +1983,16 @@ assert_result_fn!(
     "#,
     "true",
     "prop1"
+);
+
+assert_result_fn!(
+    test_object_keys_returns_only_own_enumerable_string_properties,
+    r#"
+    let target = { visible: 1 };
+    Object.defineProperty(target, "hidden", { value: 2, enumerable: false });
+    console.log(Object.keys(target).join(","));
+    "#,
+    "visible"
 );
 
 assert_result_fn!(

@@ -12,7 +12,10 @@ fn encode_uri(value: &str, component: bool) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
         let unescaped = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
             || (!component
                 && matches!(
                     byte,

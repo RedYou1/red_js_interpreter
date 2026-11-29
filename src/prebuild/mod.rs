@@ -3,6 +3,7 @@ use std::{cell::RefCell, mem::MaybeUninit, rc::Rc};
 use crate::{ARGUMENTS, CodeResult, Environment, JsValue, Prototype, Runnable, inline_borrow};
 
 pub mod array;
+pub mod collection;
 pub mod console;
 pub mod date;
 pub mod error;
@@ -16,6 +17,7 @@ pub mod regex;
 pub mod string;
 pub mod symbol;
 pub mod uri;
+pub mod url_search_params;
 
 pub fn prebuild_runnable<const WANTED_PARAM: usize>(
     env: Environment,
@@ -129,6 +131,7 @@ macro_rules! new_class {
                         }, format!("{}.{{{}}}", stringify!($name), stringify!($fn_name2)).leak(), $fn_type2, $($fn_block2);+),
                     )*
                 ]),
+                property_descriptors: std::collections::HashMap::new(),
                 non_enumerable: std::collections::HashSet::new(),
                 formating: false,
             })));

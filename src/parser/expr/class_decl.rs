@@ -97,6 +97,7 @@ impl Expr for ClassDecl {
                 excess: None,
                 parameter_initializers: vec![],
                 body: Rc::new([]),
+                var_names: Vec::new(),
                 generator: false,
                 insert: false,
                 insert_if_absent: false,

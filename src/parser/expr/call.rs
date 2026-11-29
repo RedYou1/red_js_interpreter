@@ -35,13 +35,13 @@ impl Expr for Call {
             };
             let func_proto = match inline_borrow!(func.clone()) {
                 JsValue::Prototype(function) => function,
-                other => panic!("expr::Call {expression} received {other:?}"),
+                other => panic!("expr::Call {expression} received {other:?} with receiver {this:?}"),
             };
             let mut args_evaluated: Vec<Rc<RefCell<JsValue>>> = Vec::new();
             for arg in args.iter() {
                 match run_sub(arg, env.clone(), &mut CodeIndex::new()) {
                     CodeResult::Normal(res) | CodeResult::NormalMember(res, _, _) => {
-                        if let Some(spread) = expand_spread(&res) {
+                        if let Some(spread) = expand_spread(&res, &expression) {
                             args_evaluated.extend(spread);
                         } else {
                             args_evaluated.push(res);
@@ -126,7 +126,7 @@ impl Expr for Call {
                             LogLevel::Fatal,
                             "Expr::Call target is not a function, generator, or constructable object",
                         );
-                        panic!("call a none function or generator {:?}", func);
+                        panic!("call a none function or generator for {expression}: {func:?}");
                     }
                 }
             };
@@ -152,6 +152,7 @@ pub struct OptionalCall {
 
 impl Expr for OptionalCall {
     fn compile(&self, environment: Environment) -> Vec<Code> {
+        let expression = format!("{self:?}");
         let func = self.func.compile(environment.clone());
         let args = self
             .args
@@ -182,7 +183,7 @@ impl Expr for OptionalCall {
                     CodeResult::Normal(value) | CodeResult::NormalMember(value, _, _) => value,
                     result => return result,
                 };
-                if let Some(spread) = crate::parser::expr::expand_spread(&result) {
+                if let Some(spread) = crate::parser::expr::expand_spread(&result, &expression) {
                     evaluated_arguments.extend(spread);
                 } else {
                     evaluated_arguments.push(result);

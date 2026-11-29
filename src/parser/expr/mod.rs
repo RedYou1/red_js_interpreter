@@ -9,6 +9,10 @@ pub trait Expr: Debug {
     fn compile(&self, env: Environment) -> Vec<Code>;
     fn duplicate(&self) -> Box<dyn Expr>;
 
+    fn compile_reference(&self, env: Environment) -> Vec<Code> {
+        self.compile(env)
+    }
+
     fn is_assignment_target(&self) -> bool {
         false
     }
@@ -200,7 +204,10 @@ impl Expr for Spread {
     }
 }
 
-pub(crate) fn expand_spread(value: &Rc<RefCell<JsValue>>) -> Option<Vec<Rc<RefCell<JsValue>>>> {
+pub(crate) fn expand_spread(
+    value: &Rc<RefCell<JsValue>>,
+    context: &str,
+) -> Option<Vec<Rc<RefCell<JsValue>>>> {
     let JsValue::Prototype(wrapper) = inline_borrow!(value.clone()) else {
         return None;
     };
@@ -218,7 +225,7 @@ pub(crate) fn expand_spread(value: &Rc<RefCell<JsValue>>) -> Option<Vec<Rc<RefCe
         JsValue::Prototype(iterable) => {
             let length = Prototype::find(iterable.clone(), &"length".into()).1;
             let JsValue::BigInt(length) = inline_borrow!(length) else {
-                panic!("spread value is not an array or string")
+                panic!("spread value is not an array or string in {context}")
             };
             Some(
                 (0..length.max(0))
@@ -226,7 +233,7 @@ pub(crate) fn expand_spread(value: &Rc<RefCell<JsValue>>) -> Option<Vec<Rc<RefCe
                     .collect(),
             )
         }
-        _ => panic!("spread value is not iterable"),
+        value => panic!("spread value is not iterable in {context}: {value:?}"),
     }
 }
 

@@ -157,6 +157,7 @@ pub struct Parser {
     index: usize,
     can_multi: bool,
     extensions: ParserExtensions,
+    function_var_scopes: Vec<HashSet<String>>,
 }
 
 impl Parser {
@@ -182,6 +183,7 @@ impl Parser {
             can_multi: true,
             env,
             extensions,
+            function_var_scopes: Vec::new(),
         };
         parser.env.logger.borrow_mut().logln(LogLevel::Trace, &|| {
             format!(
@@ -206,6 +208,24 @@ impl Parser {
         });
     }
 
+    pub(crate) fn begin_function_scope(&mut self) {
+        self.function_var_scopes.push(HashSet::new());
+    }
+
+    pub(crate) fn finish_function_scope(&mut self) -> Vec<String> {
+        self.function_var_scopes
+            .pop()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn register_var(&mut self, name: String) {
+        if let Some(scope) = self.function_var_scopes.last_mut() {
+            scope.insert(name);
+        }
+    }
+
     pub const fn index(&self) -> usize {
         self.index
     }
@@ -215,6 +235,10 @@ impl Parser {
 
     pub fn expect_ident(&mut self) -> String {
         match &self.tokens[self.index] {
+            Token::Of => {
+                self.bump();
+                "of".to_owned()
+            }
             Token::Ident(s) if matches!(Token::from_keyword(s.clone()), Token::Ident(_)) => {
                 let name = s.clone();
                 self.bump();
@@ -224,13 +248,19 @@ impl Parser {
                 panic!("reserved word {name:?} cannot be used as a binding identifier");
             }
             t => {
+                let context_start = self.index.saturating_sub(8);
+                let context_end = (self.index + 8).min(self.tokens.len());
                 self.env.logger.borrow_mut().logln(LogLevel::Error, &|| {
                     format!(
                         "Parser::expect_ident expected identifier at index {} but found {:?}",
                         self.index, t
                     )
                 });
-                panic!("expected identifier, got {:?}", t);
+                panic!(
+                    "expected identifier, got {:?}; context {:?}",
+                    t,
+                    &self.tokens[context_start..context_end]
+                );
             }
         }
     }
@@ -565,23 +595,11 @@ impl Parser {
                 }
                 Token::Let | Token::Const => {
                     self.bump();
-                    if self.tokens[self.index] == Token::LBrace {
-                        res.push(Box::new(expr::ObjectDestructure::parse(self)));
-                    } else if self.tokens[self.index] == Token::LBracket {
-                        res.push(Box::new(expr::ArrayDestructure::parse(self)));
-                    } else {
-                        res.push(Box::new(expr::VarDecl::parse(self, true)));
-                    }
+                    res.extend(expr::parse_declarations(self, true));
                 }
                 Token::Var => {
                     self.bump();
-                    if self.tokens[self.index] == Token::LBrace {
-                        res.push(Box::new(expr::ObjectDestructure::parse(self)));
-                    } else if self.tokens[self.index] == Token::LBracket {
-                        res.push(Box::new(expr::ArrayDestructure::parse(self)));
-                    } else {
-                        res.push(Box::new(expr::VarDecl::parse(self, false)));
-                    }
+                    res.extend(expr::parse_declarations(self, false));
                 }
                 Token::If => {
                     self.bump();
@@ -667,7 +685,9 @@ impl Parser {
                 Token::Else => break,
                 Token::Case | Token::Default => break,
                 Token::Switch => res.push(Box::new(expr::SwitchExpr::parse(self))),
-                Token::Ident(name) if let Token::Colon = self.tokens[self.index + 1] => {
+                Token::Ident(name)
+                    if self.can_multi && self.tokens[self.index + 1] == Token::Colon =>
+                {
                     let name = name.clone();
                     self.bump();
                     self.bump();
@@ -713,20 +733,28 @@ impl Parser {
                     }
                     assert_eq!(self.tokens[self.index], Token::Arrow);
                     self.bump();
-                    let body: Rc<[Box<dyn Expr>]> = if self.tokens[self.index] == Token::LBrace {
-                        Rc::from(self.parse_block())
-                    } else {
-                        Rc::new([Box::new(expr::Return {
-                            expr: Some(Box::new(self.parse_expression(true))),
-                            rtype: expr::ReturnType::Return,
-                        })])
-                    };
+                    let (body, var_names): (Rc<[Box<dyn Expr>]>, Vec<String>) =
+                        if self.tokens[self.index] == Token::LBrace {
+                            self.begin_function_scope();
+                            let body = Rc::from(self.parse_block());
+                            let var_names = self.finish_function_scope();
+                            (body, var_names)
+                        } else {
+                            (
+                                Rc::new([Box::new(expr::Return {
+                                    expr: Some(Box::new(self.parse_expression(false))),
+                                    rtype: expr::ReturnType::Return,
+                                })]),
+                                Vec::new(),
+                            )
+                        };
                     res.push(Box::new(expr::FunctionDecl {
                         name: "anonymous function",
                         params,
                         excess,
                         parameter_initializers,
                         body,
+                        var_names,
                         generator: false,
                         insert: false,
                         insert_if_absent: false,
@@ -742,7 +770,17 @@ impl Parser {
                             }
                             let t = t.clone();
                             self.bump();
-                            let rhs: Box<dyn Expr> = if let Some(op) = t {
+                            let logical_operator = t.clone().filter(|op| {
+                                matches!(
+                                    op,
+                                    expr::BinaryOp::LogAnd
+                                        | expr::BinaryOp::LogOr
+                                        | expr::BinaryOp::Nullish
+                                )
+                            });
+                            let rhs: Box<dyn Expr> = if let Some(op) = t
+                                && logical_operator.is_none()
+                            {
                                 Box::new(expr::Operator {
                                     left: expr.duplicate(),
                                     op,
@@ -754,6 +792,7 @@ impl Parser {
                             res.push(Box::new(expr::Assign {
                                 target: expr,
                                 value: rhs,
+                                logical_operator,
                             }))
                         }
                         _ => res.push(expr),
@@ -793,9 +832,13 @@ impl Parser {
             }
             Token::Spread => {
                 self.bump();
-                Box::new(expr::Spread {
-                    expression: self.parse_call_or_primary(false),
-                })
+                let mut expression = self.parse_expression(false);
+                let expression = if expression.len() == 1 {
+                    expression.pop().expect("one spread operand expression")
+                } else {
+                    Box::new(expression) as Box<dyn Expr>
+                };
+                Box::new(expr::Spread { expression })
             }
             Token::LBrace => Box::new(expr::Object::parse(self)),
             Token::LBracket | Token::LParen => {
@@ -873,6 +916,12 @@ impl Parser {
                 let name = s.clone();
                 self.bump();
                 Box::new(expr::Identifier { name })
+            }
+            Token::Of => {
+                self.bump();
+                Box::new(expr::Identifier {
+                    name: "of".to_owned(),
+                })
             }
             Token::BigInt(n) => {
                 let value = *n;

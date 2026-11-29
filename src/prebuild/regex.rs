@@ -7,14 +7,24 @@ const REGEX_SOURCE: &str = "__regex_source__";
 const REGEX_FLAGS: &str = "__regex_flags__";
 const REGEX_MATCHER: &str = "__regex_matcher__";
 
-fn regex_error(env: Environment, name: &str) -> CodeResult {
+fn regex_error(env: Environment, name: &str, message: impl Into<String>) -> CodeResult {
     let error = Prototype::find(env.mem, &name.into())
         .1
         .borrow()
         .unwrap_proto("regex_error");
     let constructor = Rc::new(RefCell::new(JsValue::Prototype(error.clone())));
     CodeResult::Error(Rc::new(RefCell::new(JsValue::Prototype(
-        Prototype::new_child(error, None, [("constructor".into(), constructor)]),
+        Prototype::new_child(
+            error,
+            None,
+            [
+                ("constructor".into(), constructor),
+                (
+                    "message".into(),
+                    Rc::new(RefCell::new(JsValue::String(message.into()))),
+                ),
+            ],
+        ),
     ))))
 }
 
@@ -39,18 +49,19 @@ fn normalize_control_escapes(source: &str) -> String {
     let mut normalized = String::new();
     let mut index = 0;
     while index < chars.len() {
-        if chars[index] == '\\'
-            && chars.get(index + 1) == Some(&'\\')
-        {
+        if chars[index] == '\\' && chars.get(index + 1) == Some(&'\\') {
             normalized.push('\\');
             normalized.push('\\');
             index += 2;
         } else if chars[index] == '\\'
             && chars.get(index + 1) == Some(&'c')
-            && chars.get(index + 2).is_some_and(|character| character.is_ascii_alphabetic())
+            && chars
+                .get(index + 2)
+                .is_some_and(|character| character.is_ascii_alphabetic())
         {
             let control = (chars[index + 2].to_ascii_uppercase() as u32) - ('A' as u32) + 1;
-            normalized.push(char::from_u32(control).expect("control escape should be a code point"));
+            normalized
+                .push(char::from_u32(control).expect("control escape should be a code point"));
             index += 3;
         } else {
             normalized.push(chars[index]);
@@ -80,15 +91,29 @@ fn has_invalid_unicode_identity_escape(source: &str) -> bool {
                 };
                 if matches!(
                     escaped,
-                    '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{'
-                        | '}' | '|' | '/'
+                    '^' | '$'
+                        | '\\'
+                        | '.'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '/'
                 ) || (in_class && escaped == '-')
                 {
                     index += 2;
                     continue;
                 }
-                if matches!(escaped, 'b' | 'f' | 'n' | 'r' | 't' | 'v' | 'd' | 'D' | 's' | 'S' | 'w' | 'W')
-                    && !(in_class && escaped == 'B')
+                if matches!(
+                    escaped,
+                    'b' | 'f' | 'n' | 'r' | 't' | 'v' | 'd' | 'D' | 's' | 'S' | 'w' | 'W'
+                ) && !(in_class && escaped == 'B')
                 {
                     index += 2;
                     continue;
@@ -121,20 +146,23 @@ fn has_invalid_unicode_identity_escape(source: &str) -> bool {
                     continue;
                 }
                 if escaped == 'u' {
-                    if chars
-                        .get(index + 2..index + 6)
-                        .is_some_and(|digits| digits.iter().all(|character| character.is_ascii_hexdigit()))
-                    {
+                    if chars.get(index + 2..index + 6).is_some_and(|digits| {
+                        digits.iter().all(|character| character.is_ascii_hexdigit())
+                    }) {
                         index += 6;
                         continue;
                     }
                     if chars.get(index + 2) == Some(&'{') {
-                        let Some(end) = chars[index + 3..].iter().position(|character| *character == '}')
+                        let Some(end) = chars[index + 3..]
+                            .iter()
+                            .position(|character| *character == '}')
                         else {
                             return true;
                         };
                         let digits = &chars[index + 3..index + 3 + end];
-                        if !digits.is_empty() && digits.iter().all(|character| character.is_ascii_hexdigit()) {
+                        if !digits.is_empty()
+                            && digits.iter().all(|character| character.is_ascii_hexdigit())
+                        {
                             index += end + 4;
                             continue;
                         }
@@ -142,7 +170,9 @@ fn has_invalid_unicode_identity_escape(source: &str) -> bool {
                     return true;
                 }
                 if escaped == 'k' && chars.get(index + 2) == Some(&'<') {
-                    let Some(end) = chars[index + 3..].iter().position(|character| *character == '>')
+                    let Some(end) = chars[index + 3..]
+                        .iter()
+                        .position(|character| *character == '>')
                     else {
                         return true;
                     };
@@ -161,9 +191,12 @@ fn has_invalid_unicode_identity_escape(source: &str) -> bool {
     false
 }
 
-fn compile_matcher(source: &str) -> Result<Rc<RedGex>, ()> {
+fn compile_matcher(source: &str, flags: &str) -> Result<Rc<RedGex>, ()> {
     let source = if source == "(?:)" { "" } else { source };
-    catch_unwind(AssertUnwindSafe(|| Rc::new(RedGex::new(source)))).map_err(|_| ())
+    catch_unwind(AssertUnwindSafe(|| {
+        Rc::new(RedGex::new_with_flags(source, flags))
+    }))
+    .map_err(|_| ())
 }
 
 fn make_regex(
@@ -171,13 +204,28 @@ fn make_regex(
     source: String,
     flags: String,
 ) -> Result<Rc<RefCell<JsValue>>, CodeResult> {
-    let flags = checked_flags(&flags).ok_or_else(|| regex_error(env.clone(), "SyntaxError"))?;
+    let flags = checked_flags(&flags).ok_or_else(|| {
+        regex_error(
+            env.clone(),
+            "SyntaxError",
+            format!("invalid regular expression flags: {flags}"),
+        )
+    })?;
     if flags.contains('u') && has_invalid_unicode_identity_escape(&source) {
-        return Err(regex_error(env.clone(), "SyntaxError"));
+        return Err(regex_error(
+            env.clone(),
+            "SyntaxError",
+            format!("invalid Unicode escape in regular expression: /{source}/{flags}"),
+        ));
     }
     let normalized_source = normalize_control_escapes(&source);
-    let matcher =
-        compile_matcher(&normalized_source).map_err(|_| regex_error(env.clone(), "SyntaxError"))?;
+    let matcher = compile_matcher(&normalized_source, &flags).map_err(|_| {
+        regex_error(
+            env.clone(),
+            "SyntaxError",
+            format!("invalid or unsupported regular expression: /{source}/{flags}"),
+        )
+    })?;
     let regex = Prototype::find(env.mem.clone(), &stringify!(RegExp).into())
         .1
         .borrow()
@@ -279,7 +327,11 @@ fn update_regex(
 fn to_string(env: Environment, value: Rc<RefCell<JsValue>>) -> Result<String, CodeResult> {
     match inline_borrow!(value.clone()) {
         JsValue::String(value) => Ok(value),
-        JsValue::Symbol(_, _) => Err(regex_error(env, "TypeError")),
+        JsValue::Symbol(_, _) => Err(regex_error(
+            env,
+            "TypeError",
+            "cannot convert a Symbol value to a string",
+        )),
         JsValue::Prototype(object) => {
             let method = Prototype::find(object, &"toString".into()).1;
             let JsValue::Prototype(method) = inline_borrow!(method) else {
@@ -305,7 +357,11 @@ fn compile_regex(
     arguments: Vec<Rc<RefCell<JsValue>>>,
 ) -> CodeResult {
     let Some((object, _, _)) = regex_parts(&this) else {
-        return regex_error(env, "TypeError");
+        return regex_error(
+            env,
+            "TypeError",
+            "RegExp.prototype.compile called on incompatible receiver",
+        );
     };
     let pattern = arguments
         .first()
@@ -317,7 +373,11 @@ fn compile_regex(
             .get(1)
             .is_some_and(|flags| !matches!(inline_borrow!(flags), JsValue::Undefined))
         {
-            return regex_error(env, "TypeError");
+            return regex_error(
+                env,
+                "TypeError",
+                "RegExp cannot be constructed from a RegExp and flags",
+            );
         }
         (source, flags)
     } else {
@@ -341,11 +401,23 @@ fn compile_regex(
     };
     let flags = match checked_flags(&flags) {
         Some(flags) => flags,
-        None => return regex_error(env, "SyntaxError"),
+        None => {
+            return regex_error(
+                env,
+                "SyntaxError",
+                format!("invalid regular expression flags: {flags}"),
+            );
+        }
     };
-    let matcher = match compile_matcher(&source) {
+    let matcher = match compile_matcher(&source, &flags) {
         Ok(matcher) => matcher,
-        Err(()) => return regex_error(env, "SyntaxError"),
+        Err(()) => {
+            return regex_error(
+                env,
+                "SyntaxError",
+                format!("invalid or unsupported regular expression: /{source}/{flags}"),
+            );
+        }
     };
     update_regex(&object, source, flags, matcher);
     CodeResult::Return(this)

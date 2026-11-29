@@ -253,7 +253,8 @@ impl<'a> Lexer<'a> {
             self.read_unicode_escape()
                 .expect("invalid Unicode escape in identifier")
         } else {
-            self.bump().expect("identifier should have a first character")
+            self.bump()
+                .expect("identifier should have a first character")
         };
         if !is_ident_start(first) {
             panic!("invalid identifier start character {first:?}");
@@ -509,6 +510,14 @@ impl<'a> Lexer<'a> {
                 }
                 '&' => {
                     self.bump();
+                    if self.peek() == Some('&') {
+                        if self.chars.clone().next() == Some('=') {
+                            self.bump();
+                            self.bump();
+                            return Token::Assign(Some(BinaryOp::LogAnd));
+                        }
+                        return Token::And;
+                    }
                     if self.peek() == Some('=') {
                         self.bump();
                         return Token::Assign(Some(BinaryOp::BinAnd));
@@ -517,6 +526,14 @@ impl<'a> Lexer<'a> {
                 }
                 '|' => {
                     self.bump();
+                    if self.peek() == Some('|') {
+                        if self.chars.clone().next() == Some('=') {
+                            self.bump();
+                            self.bump();
+                            return Token::Assign(Some(BinaryOp::LogOr));
+                        }
+                        return Token::Or;
+                    }
                     if self.peek() == Some('=') {
                         self.bump();
                         return Token::Assign(Some(BinaryOp::BinOr));
@@ -603,6 +620,10 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     if self.peek() == Some('?') {
                         self.bump();
+                        if self.peek() == Some('=') {
+                            self.bump();
+                            return Token::Assign(Some(BinaryOp::Nullish));
+                        }
                         return Token::Nullish;
                     }
                     return Token::QMark;
@@ -764,9 +785,7 @@ impl<'a> Lexer<'a> {
                     });
                     return Token::Number(value);
                 }
-                c if is_ident_start(c)
-                    || (c == '\\' && self.chars.clone().next() == Some('u')) =>
-                {
+                c if is_ident_start(c) || (c == '\\' && self.chars.clone().next() == Some('u')) => {
                     return Token::from_keyword(self.read_identifier());
                 }
                 '\\' => {
@@ -894,11 +913,7 @@ mod tests {
 
     #[test]
     fn lexes_unicode_escaped_identifier_characters() {
-        for (source, expected) in [
-            ("$\\u0030", "$0"),
-            ("\\u0061", "a"),
-            ("foo\\u0030", "foo0"),
-        ] {
+        for (source, expected) in [("$\\u0030", "$0"), ("\\u0061", "a"), ("foo\\u0030", "foo0")] {
             let mut lexer = Lexer::new(source);
             let token = Token::Ident(expected.to_owned());
             assert_eq!(lexer.next_token(&[]), token);

@@ -84,6 +84,7 @@ pub fn default_console_config(env: Environment) -> Rc<RefCell<Prototype>> {
                 ),
             ),
         ]),
+        property_descriptors: HashMap::new(),
         non_enumerable: std::collections::HashSet::new(),
         formating: false,
     }))
